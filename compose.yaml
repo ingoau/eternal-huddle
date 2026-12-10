@@ -1,0 +1,7 @@
+services:
+  eternal-huddle:
+    image: ghcr.io/ingoau/eternal-huddle:latest
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/app/data
