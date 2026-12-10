@@ -86,6 +86,40 @@ export class Store {
     })();
   }
 
+  /** Undoes endHuddle for a huddle Slack turned out to still be running. */
+  reopenHuddle(callId: string) {
+    this.db.query("UPDATE huddles SET ended_at = NULL, end_reason = NULL WHERE call_id = ?").run(callId);
+  }
+
+  isEnded(callId: string) {
+    return (
+      this.db
+        .query<{ ended_at: number | null }, [string]>("SELECT ended_at FROM huddles WHERE call_id = ?")
+        .get(callId)?.ended_at != null
+    );
+  }
+
+  /** When someone other than `botId` last left a huddle. */
+  lastLeaveAt(callId: string, botId: string) {
+    return (
+      this.db
+        .query<{ at: number | null }, [string, string]>(
+          "SELECT max(at) AS at FROM presence WHERE call_id = ? AND kind = 'leave' AND user_id != ?",
+        )
+        .get(callId, botId)?.at ?? undefined
+    );
+  }
+
+  /** People other than `botId` who left a huddle at or after `since`. */
+  leftSince(callId: string, botId: string, since: number) {
+    return this.db
+      .query<{ user_id: string }, [string, string, number]>(
+        "SELECT DISTINCT user_id FROM presence WHERE call_id = ? AND kind = 'leave' AND user_id != ? AND at >= ?",
+      )
+      .all(callId, botId, since)
+      .map((row) => row.user_id);
+  }
+
   /** Huddles the bot never saw end, e.g. because it was stopped. */
   unfinishedHuddles() {
     return this.db
@@ -182,22 +216,18 @@ export class Store {
   }
 
   /**
-   * Gaps between the bot leaving a huddle and joining the next one, newest
-   * first: how long the channel went without the bot.
+   * How long each huddle that ended went before the bot joined the next one,
+   * newest first.
    */
   rejoinGaps(botId: string, limit = 20) {
-    const rows = this.db
-      .query<{ kind: string; at: number }, [string]>(
-        "SELECT kind, at FROM presence WHERE user_id = ? ORDER BY at, id",
+    return this.db
+      .query<{ ended_at: number; ms: number }, [string, number]>(
+        `SELECT ended_at, ms FROM (
+           SELECT h.ended_at,
+             (SELECT min(p.at) FROM presence p WHERE p.user_id = ?1 AND p.kind = 'join' AND p.at >= h.ended_at) - h.ended_at AS ms
+           FROM huddles h WHERE h.ended_at IS NOT NULL
+         ) WHERE ms IS NOT NULL ORDER BY ended_at DESC LIMIT ?2`,
       )
-      .all(botId);
-    const gaps: { leftAt: number; ms: number }[] = [];
-    for (let i = 1; i < rows.length; i++) {
-      const left = rows[i - 1]!;
-      const joined = rows[i]!;
-      if (left.kind === "leave" && joined.kind === "join")
-        gaps.push({ leftAt: left.at, ms: joined.at - left.at });
-    }
-    return gaps.reverse().slice(0, limit);
+      .all(botId, limit);
   }
 }

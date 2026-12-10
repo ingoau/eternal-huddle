@@ -1,5 +1,6 @@
 /** "3h 12m", "45m", "20s". */
 export function duration(ms: number) {
+  ms = Math.max(0, ms);
   const totalMinutes = Math.floor(ms / 60_000);
   const days = Math.floor(totalMinutes / 1440);
   const hours = Math.floor((totalMinutes % 1440) / 60);
@@ -7,7 +8,7 @@ export function duration(ms: number) {
   if (days) return `${days}d ${hours}h`;
   if (hours) return `${hours}h ${minutes}m`;
   if (minutes) return `${minutes}m`;
-  return `${Math.max(0, Math.round(ms / 1000))}s`;
+  return `${Math.round(ms / 1000)}s`;
 }
 
 /** A date and time in UTC, e.g. "11 Dec 2026, 09:05 UTC". */

@@ -80,17 +80,17 @@ export class Slack {
 
 /**
  * Keeps the realtime socket open and hands every event to `onEvent`.
- * Reconnects with backoff, and treats a socket that stops answering pings as
- * dead. `onConnected` runs after every (re)connect, so callers can catch up on
- * anything missed while it was down.
+ * Reconnects with backoff, and treats a socket that goes quiet for 30 seconds
+ * (no hello, no pong) as dead. `onConnected` runs after every (re)connect, so
+ * callers can catch up on anything missed while it was down.
  */
 export class Realtime {
   private socket?: WebSocket;
   private reconnectUrl?: string;
   private attempts = 0;
   private stopped = false;
-  private timer?: ReturnType<typeof setInterval>;
-  private lastInboundAt = 0;
+  private watchdog?: ReturnType<typeof setInterval>;
+  private retry?: ReturnType<typeof setTimeout>;
 
   constructor(
     private slack: Slack,
@@ -105,35 +105,58 @@ export class Realtime {
 
   stop() {
     this.stopped = true;
-    clearInterval(this.timer);
+    clearInterval(this.watchdog);
+    clearTimeout(this.retry);
     this.socket?.close();
   }
 
+  private scheduleOpen(reason: string) {
+    if (this.stopped || this.retry) return;
+    const delay = Math.min(30_000, 1_000 * 2 ** this.attempts++);
+    log("realtime.closed", { reason, retryInMs: delay });
+    this.retry = setTimeout(() => {
+      this.retry = undefined;
+      this.open();
+    }, delay);
+  }
+
   private open() {
+    if (this.stopped) return;
     // A reconnect_url is only good for one try; after that, back to the gateway.
     const url = this.reconnectUrl ?? this.slack.realtimeUrl().toString();
     this.reconnectUrl = undefined;
-    const socket = new WebSocket(url, {
-      headers: { cookie: this.slack.cookieHeader },
-    } as never);
+    let socket: WebSocket;
+    try {
+      socket = new WebSocket(url, { headers: { cookie: this.slack.cookieHeader } } as never);
+    } catch (error) {
+      this.scheduleOpen(`could not open: ${errorMessage(error)}`);
+      return;
+    }
     this.socket = socket;
-    this.lastInboundAt = Date.now();
+    let lastInboundAt = Date.now();
+    let ready = false;
     let closed = false;
     const close = (reason: string) => {
       if (closed) return;
       closed = true;
-      clearInterval(this.timer);
+      clearInterval(this.watchdog);
       try {
         socket.close();
       } catch {}
-      if (this.stopped) return;
-      const delay = Math.min(30_000, 1_000 * 2 ** this.attempts++);
-      log("realtime.closed", { reason, retryInMs: delay });
-      setTimeout(() => this.open(), delay);
+      this.scheduleOpen(reason);
     };
+    clearInterval(this.watchdog);
+    this.watchdog = setInterval(() => {
+      if (Date.now() - lastInboundAt > 30_000) return close(ready ? "no response for 30s" : "no hello within 30s");
+      if (!ready) return;
+      try {
+        socket.send(JSON.stringify({ type: "ping", id: Date.now() }));
+      } catch {}
+    }, 5_000);
 
     socket.addEventListener("message", (message) => {
-      this.lastInboundAt = Date.now();
+      if (closed) return;
+      lastInboundAt = Date.now();
       let event: SlackResponse;
       try {
         event = JSON.parse(String(message.data));
@@ -144,16 +167,14 @@ export class Realtime {
       // The reconnect URL carries a session credential, so it stays out of the log.
       if (event.type !== "reconnect_url") logSlackEvent(event);
       if (event.type === "hello") {
+        ready = true;
         this.attempts = 0;
-        clearInterval(this.timer);
-        this.timer = setInterval(() => {
-          if (Date.now() - this.lastInboundAt > 30_000) return close("no response for 30s");
-          try {
-            socket.send(JSON.stringify({ type: "ping", id: Date.now() }));
-          } catch {}
-        }, 5_000);
         log("realtime.connected");
-        this.onConnected();
+        try {
+          this.onConnected();
+        } catch (error) {
+          log("realtime.handler_failed", { type: "hello", error: errorMessage(error) });
+        }
         return;
       }
       if (event.type === "reconnect_url" && typeof event.url === "string") {

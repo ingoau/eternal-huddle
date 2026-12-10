@@ -27,11 +27,6 @@ export const config = {
   cookie: required("SLACK_XOXD"),
   /** The channel the huddle lives in. */
   channelId: required("CHANNEL_ID"),
-  /**
-   * The thread every huddle runs in. Without it, the first huddle starts at
-   * the top of the channel and its thread is used from then on.
-   */
-  threadTs: optional("THREAD_TS"),
   /** The canvas the leaderboard is written to; no leaderboard without it. */
   canvasId: optional("CANVAS_ID"),
   /** Where Slack hosts the huddle's media. Nothing is streamed, so it hardly matters. */

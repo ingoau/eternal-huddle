@@ -311,9 +311,9 @@ export async function connectMedia(
 
     return {
       /** Leaves the meeting properly, so Slack sees the bot go at once. */
-      leave() {
+      async leave() {
         if (over) return;
-        send("LEAVE", { leave: {} });
+        if (send("LEAVE", { leave: {} })) await wait("LEAVE_ACK", 3_000).catch(() => {});
         teardown();
       },
       /** Drops the connection without leaving, e.g. on shutdown. */
