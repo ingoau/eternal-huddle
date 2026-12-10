@@ -29,6 +29,11 @@ export const config = {
   channelId: required("CHANNEL_ID"),
   /** The canvas the leaderboard is written to; no leaderboard without it. */
   canvasId: optional("CANVAS_ID"),
+  /**
+   * A user OAuth token (xoxp-) for the same account, from a Slack app with the
+   * canvases:write user scope. canvases.edit refuses browser-session tokens.
+   */
+  xoxp: optional("SLACK_XOXP"),
   /** Where Slack hosts the huddle's media. Nothing is streamed, so it hardly matters. */
   region: optional("SLACK_HUDDLE_REGION") ?? "us-east-1",
   /**

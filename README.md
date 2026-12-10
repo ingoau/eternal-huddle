@@ -13,7 +13,7 @@ Slack ends every huddle after about a day. When that happens, the bot starts the
 - **Logging:** every event goes to `data/logs/events.jsonl`. Every join and leave, the bot's own included, goes to SQLite (`data/eternal-huddle.sqlite`).
 - **Leaderboard canvas:** rebuilt every 5 minutes.
 
-It signs in as a normal Slack account using that account's browser session: an `xoxc-` token and its `d` cookie (`xoxd-`). The account must be allowed to post in the channel. See [.env.example](.env.example) for the settings.
+It signs in as a normal Slack account using that account's browser session: an `xoxc-` token and its `d` cookie (`xoxd-`). The account must be allowed to post in the channel. The leaderboard canvas also needs a user OAuth token (`xoxp-`) for the same account, from a Slack app with the `canvases:write` user scope, because `canvases.edit` refuses browser-session tokens. See [.env.example](.env.example) for the settings.
 
 ## Running
 

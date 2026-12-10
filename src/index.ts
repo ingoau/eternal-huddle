@@ -24,7 +24,7 @@ const realtime = new Realtime(
   () => void keeper.check().catch((error) => log("huddle.check_failed", { error: errorMessage(error) })),
 );
 realtime.start();
-startCanvas(slack, store, keeper);
+void startCanvas(slack, store, keeper).catch((error) => log("canvas.failed", { error: errorMessage(error) }));
 
 let stopping = false;
 const stop = (signal: string) => {
