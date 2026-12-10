@@ -1,0 +1,203 @@
+import { Database } from "bun:sqlite";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+
+export type Source = "realtime" | "poll" | "self" | "end";
+
+/**
+ * Everything the bot remembers, in SQLite. Times are Unix milliseconds.
+ *
+ * - `huddles`: every huddle the bot has been in.
+ * - `presence`: every join and leave, the bot's own included, so the gap
+ *   between a huddle ending and the bot rejoining shows up.
+ * - `sessions`: each stretch someone spent in a huddle, for the leaderboard.
+ * - `optins`: who wants to be invited back into a new huddle.
+ * - `state`: odds and ends, such as the thread huddles run in.
+ */
+export class Store {
+  readonly db: Database;
+
+  constructor(dir: string) {
+    mkdirSync(dir, { recursive: true });
+    this.db = new Database(join(dir, "eternal-huddle.sqlite"), { create: true, strict: true });
+    this.db.run("PRAGMA journal_mode = WAL");
+    this.db.run("PRAGMA busy_timeout = 5000");
+    this.db.run(`CREATE TABLE IF NOT EXISTS huddles (
+      call_id TEXT PRIMARY KEY,
+      channel_id TEXT NOT NULL,
+      thread_ts TEXT,
+      started_at INTEGER NOT NULL,
+      ended_at INTEGER,
+      end_reason TEXT
+    )`);
+    this.db.run(`CREATE TABLE IF NOT EXISTS presence (
+      id INTEGER PRIMARY KEY,
+      call_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('join', 'leave')),
+      at INTEGER NOT NULL,
+      source TEXT NOT NULL
+    )`);
+    this.db.run("CREATE INDEX IF NOT EXISTS presence_call ON presence (call_id, kind)");
+    this.db.run(`CREATE TABLE IF NOT EXISTS sessions (
+      id INTEGER PRIMARY KEY,
+      call_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      joined_at INTEGER NOT NULL,
+      left_at INTEGER
+    )`);
+    this.db.run("CREATE INDEX IF NOT EXISTS sessions_user ON sessions (user_id)");
+    this.db.run("CREATE INDEX IF NOT EXISTS sessions_open ON sessions (call_id, user_id, left_at)");
+    this.db.run(`CREATE TABLE IF NOT EXISTS optins (
+      user_id TEXT PRIMARY KEY,
+      opted_in INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    )`);
+    this.db.run("CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  }
+
+  getState(key: string) {
+    return this.db.query<{ value: string }, [string]>("SELECT value FROM state WHERE key = ?").get(key)
+      ?.value;
+  }
+
+  setState(key: string, value: string) {
+    this.db
+      .query("INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+      .run(key, value);
+  }
+
+  /** Records a huddle the first time the bot is in it. */
+  addHuddle(callId: string, channelId: string, threadTs: string | undefined, startedAt: number) {
+    this.db
+      .query(
+        "INSERT INTO huddles (call_id, channel_id, thread_ts, started_at) VALUES (?, ?, ?, ?) ON CONFLICT (call_id) DO NOTHING",
+      )
+      .run(callId, channelId, threadTs ?? null, startedAt);
+  }
+
+  /** Marks a huddle over and closes everyone's open sessions in it. */
+  endHuddle(callId: string, at: number, reason: string) {
+    this.db.transaction(() => {
+      this.db
+        .query("UPDATE huddles SET ended_at = ?, end_reason = ? WHERE call_id = ? AND ended_at IS NULL")
+        .run(at, reason, callId);
+      this.db.query("UPDATE sessions SET left_at = ? WHERE call_id = ? AND left_at IS NULL").run(at, callId);
+    })();
+  }
+
+  /** Huddles the bot never saw end, e.g. because it was stopped. */
+  unfinishedHuddles() {
+    return this.db
+      .query<{ call_id: string }, []>("SELECT call_id FROM huddles WHERE ended_at IS NULL")
+      .all()
+      .map((row) => row.call_id);
+  }
+
+  join(callId: string, userId: string, at: number, source: Source) {
+    this.db.transaction(() => {
+      this.db
+        .query("INSERT INTO presence (call_id, user_id, kind, at, source) VALUES (?, ?, 'join', ?, ?)")
+        .run(callId, userId, at, source);
+      this.db
+        .query("INSERT INTO sessions (call_id, user_id, joined_at) VALUES (?, ?, ?)")
+        .run(callId, userId, at);
+    })();
+  }
+
+  leave(callId: string, userId: string, at: number, source: Source) {
+    this.db.transaction(() => {
+      this.db
+        .query("INSERT INTO presence (call_id, user_id, kind, at, source) VALUES (?, ?, 'leave', ?, ?)")
+        .run(callId, userId, at, source);
+      this.db
+        .query("UPDATE sessions SET left_at = ? WHERE call_id = ? AND user_id = ? AND left_at IS NULL")
+        .run(at, callId, userId);
+    })();
+  }
+
+  /** Who the database has in a huddle right now: open sessions. */
+  openParticipants(callId: string) {
+    return this.db
+      .query<{ user_id: string }, [string]>(
+        "SELECT DISTINCT user_id FROM sessions WHERE call_id = ? AND left_at IS NULL",
+      )
+      .all(callId)
+      .map((row) => row.user_id);
+  }
+
+  /** How many times people other than `botId` have joined a huddle. */
+  joinCount(callId: string, botId: string) {
+    return (
+      this.db
+        .query<{ n: number }, [string, string]>(
+          "SELECT count(*) AS n FROM presence WHERE call_id = ? AND kind = 'join' AND user_id != ?",
+        )
+        .get(callId, botId)?.n ?? 0
+    );
+  }
+
+  setOptIn(userId: string, optedIn: boolean) {
+    this.db
+      .query(
+        "INSERT INTO optins (user_id, opted_in, updated_at) VALUES (?, ?, ?) ON CONFLICT (user_id) DO UPDATE SET opted_in = excluded.opted_in, updated_at = excluded.updated_at",
+      )
+      .run(userId, optedIn ? 1 : 0, Date.now());
+  }
+
+  isOptedIn(userId: string) {
+    return (
+      this.db.query<{ opted_in: number }, [string]>("SELECT opted_in FROM optins WHERE user_id = ?").get(userId)
+        ?.opted_in === 1
+    );
+  }
+
+  /** Total time and joins per person, most time first. */
+  leaderboard(botId: string, now = Date.now()) {
+    return this.db
+      .query<{ user_id: string; ms: number; joins: number }, [number, string]>(
+        `SELECT user_id, sum(coalesce(left_at, ?) - joined_at) AS ms, count(*) AS joins
+         FROM sessions WHERE user_id != ? GROUP BY user_id ORDER BY ms DESC`,
+      )
+      .all(now, botId);
+  }
+
+  /** Overall numbers for the canvas. */
+  totals(botId: string, now = Date.now()) {
+    const huddles = this.db
+      .query<{ n: number; first: number | null }, []>("SELECT count(*) AS n, min(started_at) AS first FROM huddles")
+      .get()!;
+    const people = this.db
+      .query<{ n: number; ms: number | null; joins: number }, [number, string]>(
+        "SELECT count(DISTINCT user_id) AS n, sum(coalesce(left_at, ?) - joined_at) AS ms, count(*) AS joins FROM sessions WHERE user_id != ?",
+      )
+      .get(now, botId)!;
+    return {
+      huddles: huddles.n,
+      since: huddles.first,
+      people: people.n,
+      ms: people.ms ?? 0,
+      joins: people.joins,
+    };
+  }
+
+  /**
+   * Gaps between the bot leaving a huddle and joining the next one, newest
+   * first: how long the channel went without the bot.
+   */
+  rejoinGaps(botId: string, limit = 20) {
+    const rows = this.db
+      .query<{ kind: string; at: number }, [string]>(
+        "SELECT kind, at FROM presence WHERE user_id = ? ORDER BY at, id",
+      )
+      .all(botId);
+    const gaps: { leftAt: number; ms: number }[] = [];
+    for (let i = 1; i < rows.length; i++) {
+      const left = rows[i - 1]!;
+      const joined = rows[i]!;
+      if (left.kind === "leave" && joined.kind === "join")
+        gaps.push({ leftAt: left.at, ms: joined.at - left.at });
+    }
+    return gaps.reverse().slice(0, limit);
+  }
+}
