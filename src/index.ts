@@ -1,8 +1,8 @@
-import { startCanvas } from "./canvas.ts";
 import { config } from "./config.ts";
 import { Store } from "./db.ts";
 import { DirectMessages } from "./dm.ts";
 import { Keeper } from "./keeper.ts";
+import { Leaderboard } from "./leaderboard.ts";
 import { errorMessage, log, openLog } from "./log.ts";
 import { Realtime, Slack } from "./slack.ts";
 
@@ -24,7 +24,10 @@ const realtime = new Realtime(
   () => void keeper.check().catch((error) => log("huddle.check_failed", { error: errorMessage(error) })),
 );
 realtime.start();
-startCanvas(slack, store, keeper);
+const leaderboard = new Leaderboard(slack, store, keeper);
+// A new huddle gets the leaderboard posted again right under it.
+keeper.onJoined = () => leaderboard.refresh();
+leaderboard.start();
 
 let stopping = false;
 const stop = (signal: string) => {

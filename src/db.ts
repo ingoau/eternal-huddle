@@ -196,7 +196,7 @@ export class Store {
       .all(now, botId);
   }
 
-  /** Overall numbers for the canvas. */
+  /** Overall numbers for the leaderboard. */
   totals(botId: string, now = Date.now()) {
     const huddles = this.db
       .query<{ n: number; first: number | null }, []>("SELECT count(*) AS n, min(started_at) AS first FROM huddles")

@@ -11,7 +11,7 @@ Slack ends every huddle after about a day. When that happens, the bot starts the
 - **Restarts:** a huddle that has had at least 10 joins and nobody but the bot in it for 10 minutes is restarted, so it starts fresh. Slack caps a huddle at 250 joins.
 - **Opt-in by DM:** `in`, `out` and `me`.
 - **Logging:** every event goes to `data/logs/events.jsonl`. Every join and leave, the bot's own included, goes to SQLite (`data/eternal-huddle.sqlite`).
-- **Leaderboard canvas:** rebuilt every 5 minutes.
+- **Leaderboard:** a pinned message in the channel, updated every 5 minutes. Each new huddle gets it posted again (and the old one deleted), so it stays at the bottom of the channel, right under the huddle.
 
 It signs in as a normal Slack account using that account's browser session: an `xoxc-` token and its `d` cookie (`xoxd-`). The account must be allowed to post in the channel. See [.env.example](.env.example) for the settings.
 

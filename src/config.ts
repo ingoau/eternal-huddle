@@ -27,8 +27,6 @@ export const config = {
   cookie: required("SLACK_XOXD"),
   /** The channel the huddle lives in. */
   channelId: required("CHANNEL_ID"),
-  /** The canvas the leaderboard is written to; no leaderboard without it. */
-  canvasId: optional("CANVAS_ID"),
   /** Where Slack hosts the huddle's media. Nothing is streamed, so it hardly matters. */
   region: optional("SLACK_HUDDLE_REGION") ?? "us-east-1",
   /**

@@ -85,6 +85,8 @@ export class Keeper {
   private realtimeAt = new Map<string, number>();
   private checking?: Promise<void>;
   private stopped = false;
+  /** Called each time the bot is in a huddle, new or rejoined. */
+  onJoined?: (callId: string) => void;
 
   constructor(
     private slack: Slack,
@@ -239,6 +241,7 @@ export class Keeper {
     current.connectedAt = Date.now();
     this.markJoin(callId, this.botId, "self");
     log("huddle.joined", { callId });
+    this.onJoined?.(callId);
 
     await this.check().catch((error) => log("huddle.check_failed", { callId, error: errorMessage(error) }));
     if (!current.done) await this.invite(callId);
