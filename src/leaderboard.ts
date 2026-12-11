@@ -103,7 +103,7 @@ export class Leaderboard {
 
   private async text(callId: string | undefined, now = Date.now()) {
     const botId = this.slack.userId;
-    const lines = [":headphones: *Eternal huddle*"];
+    const lines: string[] = [];
 
     const totals = this.store.totals(botId, now);
     if (callId) {
