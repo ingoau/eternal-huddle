@@ -49,49 +49,19 @@ export function leaderboardMarkdown(store: Store, keeper: Keeper, botId: string,
   return lines.join("\n");
 }
 
-/** Calls the Web API with the xoxp token. */
-async function webApi(xoxp: string, method: string, body: Record<string, unknown>) {
-  const response = await fetch(`https://slack.com/api/${method}`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${xoxp}`, "content-type": "application/json; charset=utf-8" },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(30_000),
-  });
-  if (!response.ok) throw new Error(`${method} failed: http_${response.status}`);
-  const result = (await response.json()) as { ok?: boolean; error?: string; user_id?: string };
-  if (result.ok !== true) throw new Error(`${method} failed: ${result.error ?? "unknown_error"}`);
-  return result;
-}
-
 /** Rewrites the leaderboard canvas every few minutes. */
-export async function startCanvas(slack: Slack, store: Store, keeper: Keeper) {
-  const { canvasId, xoxp } = config;
+export function startCanvas(slack: Slack, store: Store, keeper: Keeper) {
+  const canvasId = config.canvasId;
   if (!canvasId) return;
-  if (!xoxp) {
-    log("canvas.disabled", { reason: "SLACK_XOXP is not set; canvases.edit refuses browser-session tokens" });
-    return;
-  }
-  try {
-    const auth = await webApi(xoxp, "auth.test", {});
-    if (auth.user_id !== slack.userId) {
-      log("canvas.disabled", { reason: "SLACK_XOXP belongs to a different user", userId: auth.user_id });
-      return;
-    }
-  } catch (error) {
-    log("canvas.disabled", { reason: `SLACK_XOXP does not work: ${errorMessage(error)}` });
-    return;
-  }
-
-  let sent = "";
   const update = async () => {
     try {
       const markdown = leaderboardMarkdown(store, keeper, slack.userId);
-      if (markdown === sent) return;
-      await webApi(xoxp, "canvases.edit", {
+      await slack.call("canvases.edit", {
         canvas_id: canvasId,
-        changes: [{ operation: "replace", document_content: { type: "markdown", markdown } }],
+        changes: JSON.stringify([
+          { operation: "replace", document_content: { type: "markdown", markdown } },
+        ]),
       });
-      sent = markdown;
       log("canvas.updated", { canvasId });
     } catch (error) {
       log("canvas.failed", { canvasId, error: errorMessage(error) });
