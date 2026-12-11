@@ -47,22 +47,28 @@ export class Leaderboard {
     const callId = this.keeper.callId;
     const ts = this.store.getState("leaderboard_ts");
     const postedFor = this.store.getState("leaderboard_call_id");
+    // A new message only ever goes right under a huddle the bot is in.
+    if (!ts && !callId) return;
     const text = await this.text(callId);
-    if (!ts || (callId && callId !== postedFor)) return this.repost(text, callId, ts);
+    if (callId && (!ts || callId !== postedFor)) return this.repost(text, callId, ts);
     try {
-      await this.slack.call("chat.update", { channel: config.channelId, ts, text });
+      await this.slack.call("chat.update", { channel: config.channelId, ts: ts!, text });
     } catch (error) {
       // Someone deleted it: post it again. Any other failure waits for the next try.
-      if (error instanceof SlackError && error.code === "message_not_found") return this.repost(text, callId, undefined);
+      if (error instanceof SlackError && error.code === "message_not_found") {
+        this.store.setState("leaderboard_ts", "");
+        if (callId) return this.repost(text, callId, undefined);
+        return;
+      }
       throw error;
     }
   }
 
-  private async repost(text: string, callId: string | undefined, oldTs: string | undefined) {
+  private async repost(text: string, callId: string, oldTs: string | undefined) {
     const posted = await this.slack.call("chat.postMessage", { channel: config.channelId, text });
     const ts = String(posted.ts);
     this.store.setState("leaderboard_ts", ts);
-    if (callId) this.store.setState("leaderboard_call_id", callId);
+    this.store.setState("leaderboard_call_id", callId);
     log("leaderboard.posted", { ts, callId });
     try {
       await this.slack.call("pins.add", { channel: config.channelId, timestamp: ts });
