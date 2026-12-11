@@ -22,9 +22,6 @@ const missingThreadErrors = ["thread_not_found", "message_not_found"];
 /** Slack's placeholder for a huddle with no thread. */
 const noThread = "0000000000.000000";
 
-const threadNote =
-  "Every huddle in this channel happens in this thread. DM me `in` and I'll ring you into the next one when a huddle ends while you're in it.";
-
 type Outcome =
   | { kind: "ended"; reason: string; endedAt?: number }
   | { kind: "dropped"; reason: string; final: boolean }
@@ -176,17 +173,15 @@ export class Keeper {
     }
   }
 
-  /** Remembers the thread a new huddle started, and keeps Slack from deleting it. */
-  private async adoptThread(threadTs: string) {
+  /**
+   * Remembers the thread a new huddle started. Slack deletes a huddle's thread
+   * when the huddle ends with nothing posted in it; the next huddle then finds
+   * it gone and starts a new thread, until one has messages and sticks.
+   */
+  private adoptThread(threadTs: string) {
     this.store.setState("thread_ts", threadTs);
     this.store.setState("thread_started_at", String(Date.now()));
     log("thread.chosen", { threadTs });
-    // Slack deletes a huddle's thread when the huddle ends with nothing in it.
-    try {
-      await this.slack.call("chat.postMessage", { channel: config.channelId, thread_ts: threadTs, text: threadNote });
-    } catch (error) {
-      log("thread.note_failed", { threadTs, error: errorMessage(error) });
-    }
   }
 
   /** Joins (or starts) the huddle and stays until it is over. */
@@ -216,7 +211,7 @@ export class Keeper {
       // Should not happen now that the thread is checked first; start the next one afresh.
       log("thread.none", { callId, asked: threadTs });
       this.store.setState("thread_ts", "");
-    } else if (huddleThreadTs !== this.store.getState("thread_ts")) await this.adoptThread(huddleThreadTs);
+    } else if (huddleThreadTs !== this.store.getState("thread_ts")) this.adoptThread(huddleThreadTs);
 
     const startedAt = Number(joined.huddle?.date_start) > 0 ? Number(joined.huddle.date_start) * 1000 : Date.now();
     this.store.addHuddle(callId, config.channelId, huddleThreadTs, startedAt);

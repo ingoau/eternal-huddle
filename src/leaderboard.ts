@@ -105,17 +105,16 @@ export class Leaderboard {
     const botId = this.slack.userId;
     const lines = [":headphones: *Eternal huddle*"];
 
+    const totals = this.store.totals(botId, now);
     if (callId) {
-      const huddle = this.store.db
-        .query<{ started_at: number }, [string]>("SELECT started_at FROM huddles WHERE call_id = ?")
-        .get(callId);
       const here = this.store.openParticipants(callId).filter((id) => id !== botId);
       const names = await Promise.all(here.map((id) => this.name(id)));
-      const running = huddle ? `Running for ${duration(now - huddle.started_at)}, ` : "";
-      lines.push(`${running}${plural(this.store.joinCount(callId, botId), "join", "joins")} so far.`);
-      lines.push(names.length ? `In it now: ${names.map(escape).join(", ")}` : "Nobody else is in it. Come say hi!");
+      // How long the eternal huddle has been going, across every huddle.
+      if (totals.since) lines.push(`Running for ${duration(now - totals.since)}.`);
+      lines.push(`This huddle has had ${plural(this.store.joinCount(callId, botId), "join", "joins")}.`);
+      if (names.length) lines.push(`In now: ${names.map(escape).join(", ")}`);
     } else {
-      lines.push("Starting the next huddle…");
+      lines.push("Starting a new huddle…");
     }
 
     lines.push("", "*Leaderboard*");
@@ -124,20 +123,19 @@ export class Leaderboard {
     for (const [i, row] of board.entries())
       lines.push(`${i + 1}. ${escape(await this.name(row.user_id))}: ${duration(row.ms)} (${plural(row.joins, "join", "joins")})`);
 
-    const totals = this.store.totals(botId, now);
     lines.push("", "*All time*");
     lines.push(
-      `${plural(totals.huddles, "huddle", "huddles")}${totals.since ? ` since <!date^${Math.floor(totals.since / 1000)}^{date_short}|${new Date(totals.since).toISOString().slice(0, 10)}>` : ""}, ${plural(totals.people, "person", "people")}, ${plural(totals.joins, "join", "joins")}, ${duration(totals.ms)} together.`,
+      `${plural(totals.huddles, "huddle", "huddles")}${totals.since ? ` since <!date^${Math.floor(totals.since / 1000)}^{date_short}|${new Date(totals.since).toISOString().slice(0, 10)}>` : ""} · ${plural(totals.people, "person", "people")} · ${plural(totals.joins, "join", "joins")} · ${duration(totals.ms)} in total`,
     );
     const gaps = this.store.rejoinGaps(botId, 10);
     if (gaps.length) {
       const average = gaps.reduce((sum, gap) => sum + gap.ms, 0) / gaps.length;
-      lines.push(`When a huddle ends, the next one starts in ${duration(average)} on average (last ${plural(gaps.length, "time", "times")}).`);
+      lines.push(`New huddles start ${duration(average)} after the last one ends, on average.`);
     }
 
     lines.push(
       "",
-      `DM <@${botId}> \`in\` to be rung into the next huddle when one ends while you're in it, \`out\` to stop, or \`me\` for your stats.`,
+      `DM <@${botId}> \`in\` to get re-invited when the huddle ends. \`out\` to stop, \`me\` for your stats.`,
       `_Updated <!date^${Math.floor(now / 1000)}^{time}|${new Date(now).toISOString().slice(11, 16)} UTC>_`,
     );
     return lines.join("\n");

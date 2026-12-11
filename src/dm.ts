@@ -1,14 +1,16 @@
+import { config } from "./config.ts";
 import type { Store } from "./db.ts";
 import { duration } from "./format.ts";
 import { errorMessage, log } from "./log.ts";
 import type { Slack, SlackResponse } from "./slack.ts";
 
-const help = [
-  "I keep the huddle running around the clock. Slack ends every huddle after a day, and I start the next one straight away in the same thread (a new thread each week).",
-  "• `in`: ring you into the new huddle when one ends while you're in it",
-  "• `out`: stop doing that",
-  "• `me`: your huddle stats",
-].join("\n");
+const help = (channelId: string) =>
+  [
+    `Hey! I keep a huddle running in <#${channelId}> all the time. Slack ends huddles after a day, so I start a new one right away.`,
+    "• `in`: get invited when a huddle you're in ends",
+    "• `out`: stop getting invited",
+    "• `me`: see your stats",
+  ].join("\n");
 
 /** How long before the help text is sent to the same person again. */
 const helpEveryMs = 10 * 60_000;
@@ -40,17 +42,17 @@ export class DirectMessages {
     let text: string;
     if (command === "in") {
       this.store.setOptIn(userId, true);
-      text = "You're in. When a huddle ends while you're in it, I'll ring you into the next one.";
+      text = "Done! I'll invite you to the new huddle whenever one you're in ends.";
     } else if (command === "out") {
       this.store.setOptIn(userId, false);
-      text = "You're out. I won't ring you into new huddles.";
+      text = "Done, I won't invite you anymore.";
     } else if (command === "me") {
       text = this.stats(userId);
     } else {
       const now = Date.now();
       if (now - (this.helpedAt.get(userId) ?? 0) < helpEveryMs) return;
       this.helpedAt.set(userId, now);
-      text = help;
+      text = help(config.channelId);
     }
     await this.slack.call("chat.postMessage", { channel, text });
     log("dm.answered", { userId, command });
@@ -59,13 +61,14 @@ export class DirectMessages {
   private stats(userId: string) {
     const board = this.store.leaderboard(this.slack.userId);
     const rank = board.findIndex((row) => row.user_id === userId);
-    const optedIn = this.store.isOptedIn(userId) ? "You're opted in to invites." : "You're not opted in to invites; send `in` to opt in.";
-    if (rank < 0) return `You haven't been in the huddle yet. ${optedIn}`;
+    const invites = this.store.isOptedIn(userId)
+      ? "You'll get invited when a huddle you're in ends."
+      : "Send `in` to get invited when a huddle you're in ends.";
+    if (rank < 0) return `You haven't been in the huddle yet.\n${invites}`;
     const row = board[rank]!;
     return [
-      `You've spent *${duration(row.ms)}* in the huddle over ${row.joins} ${row.joins === 1 ? "join" : "joins"}.`,
-      `That's #${rank + 1} of ${board.length} on the leaderboard.`,
-      optedIn,
+      `You've been in the huddle for *${duration(row.ms)}* (${row.joins} ${row.joins === 1 ? "join" : "joins"}). You're #${rank + 1} out of ${board.length}.`,
+      invites,
     ].join("\n");
   }
 }
