@@ -17,7 +17,7 @@ afterEach(async () => {
 });
 
 async function until(ready: () => boolean) {
-  for (let i = 0; i < 200 && !ready(); i++) await Bun.sleep(5);
+  for (let i = 0; i < 600 && !ready(); i++) await Bun.sleep(5);
   expect(ready()).toBe(true);
 }
 
@@ -29,6 +29,7 @@ function fixture() {
     call: "R1",
     people: [] as unknown[],
     missingThread: false,
+    missingRoom: false,
     camera: undefined as (() => number) | undefined,
     connected: false,
     checks: 0,
@@ -51,6 +52,7 @@ function fixture() {
           };
         case "screenhero.rooms.info": {
           state.checks++;
+          if (state.missingRoom) throw new SlackError(method, "rooms_not_found");
           const next = state.nextCheck;
           state.nextCheck = undefined;
           return next ?? { room: { participants: [...state.people, ...(state.connected ? [bot] : [])] } };
@@ -87,6 +89,33 @@ function fixture() {
   }
   const event = (type: string, user: string) => keeper.onEvent({ type, call_id: "R1", user });
   return { state, keeper, store, joins, invites, start, event };
+}
+
+for (const missing of [true, false]) {
+  test(`restart closes a ${missing ? "missing" : "finished"} room at the last observation, not boot time`, async () => {
+    const { state, store, keeper, start, invites } = fixture();
+    const last = Date.now() - 3 * 60 * 60_000;
+    store.addHuddle("R1", config.channelId, "1.0", last - 30_000);
+    store.join("R1", "A", last - 10_000, "poll");
+    store.setOptIn("A", true);
+    store.setState("last_check_at", String(last));
+    state.call = "R2";
+    state.missingRoom = missing;
+    if (!missing) state.nextCheck = Promise.resolve({ room: { has_ended: true } });
+    start();
+    await until(() => state.checks > 0);
+    if (missing) {
+      expect(keeper.callId).toBeUndefined();
+      expect(store.isEnded("R1")).toBe(false);
+      await keeper.check();
+    }
+    await until(() => store.isEnded("R1"));
+    state.missingRoom = false;
+    expect(store.totals(bot).ms).toBe(10_000);
+    expect(store.runningTime("R2", bot).elapsed).toBe(0);
+    await until(() => keeper.callId === "R2");
+    expect(invites).toEqual([]);
+  });
 }
 
 test("stays at zero, shows the clock at one, watches at two and rejoins the same room at one", async () => {

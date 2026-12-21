@@ -27,4 +27,4 @@ docker compose up -d
 
 The image is built by GitHub Actions on every push to `main` and published as `ghcr.io/ingoau/eternal-huddle:latest`.
 
-For development, install FFmpeg with libx264 and the Inter font as in the Dockerfile. Run `bun install`, then `bun run check` and `bun test` (dummy Slack settings work for tests). Use `bun run start` with real credentials to run the keeper.
+For development, install FFmpeg with libx264 and the Inter font as in the Dockerfile. Run `bun install`, then `bun run check` and `bun test`. Tests use a fake Slack client and need no credentials. Use `bun run start` with real credentials to run the keeper.

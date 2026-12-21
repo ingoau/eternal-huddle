@@ -40,6 +40,7 @@ type Current = {
   checking?: Promise<void>;
   checkAgain: boolean;
   checkedAt: number;
+  lastSeenAt: number;
   revision: number;
   ready: boolean;
   synced: boolean;
@@ -104,7 +105,7 @@ export class Keeper {
 
   /** The live huddle, including when the bot is watching from outside. */
   get callId() {
-    return this.current && !this.current.done ? this.current.callId : undefined;
+    return this.current?.synced && !this.current.done ? this.current.callId : undefined;
   }
 
   async run() {
@@ -253,6 +254,7 @@ export class Keeper {
     const current: Current = {
       callId, connectedAt: Date.now(), done: false, missedChecks: 0, goneChecks: 0,
       checkAgain: false, checkedAt: 0, revision: 0, ready: false, synced: false, pendingLeaves: new Map(),
+      lastSeenAt: (known && Number(this.store.getState("last_check_at"))) || Date.now(),
       over: Promise.withResolvers<Outcome>(),
     };
     this.current = current;
@@ -281,12 +283,12 @@ export class Keeper {
       switch (outcome.kind) {
         case "replaced":
           this.pendingJoin = outcome.joined;
-          this.settle(callId, Date.now(), outcome.reason);
+          this.settle(callId, Date.now(), outcome.reason, current.pendingLeaves);
           return { waitMs: 0, healthy };
         case "ended":
           current.media?.close();
           this.markLeave(callId, this.botId, "end");
-          this.settle(callId, outcome.endedAt ?? Date.now(), outcome.reason);
+          this.settle(callId, outcome.endedAt ?? Date.now(), outcome.reason, current.pendingLeaves);
           return { waitMs: 1_000, healthy };
         case "restart":
           // Slack ends a huddle once its last person leaves. Joining again
@@ -341,6 +343,7 @@ export class Keeper {
     const userId = event.user;
     if (typeof userId !== "string" || userId === this.botId) return;
     current.revision++;
+    current.lastSeenAt = Date.now();
     if (type === "sh_room_join") {
       current.pendingLeaves.delete(userId);
       this.markJoin(current.callId, userId, "realtime");
@@ -385,12 +388,15 @@ export class Keeper {
     if (current.done || current.revision !== revision) return;
     if (!room) {
       // Slack no longer knows the huddle. Twice in a row, in case it is a blip.
-      if (++current.goneChecks >= 2) this.finish(current, { kind: "ended", reason: "huddle gone (check)" });
+      if (++current.goneChecks >= 2)
+        this.finish(current, { kind: "ended", reason: "huddle gone (check)", endedAt: current.lastSeenAt });
       return;
     }
     current.goneChecks = 0;
     if (roomEnded(room)) {
-      this.finish(current, { kind: "ended", reason: "huddle ended (check)", endedAt: endedAtOf(room) });
+      this.finish(current, {
+        kind: "ended", reason: "huddle ended (check)", endedAt: endedAtOf(room) ?? current.lastSeenAt,
+      });
       return;
     }
     // A shape this cannot read must not pass for an empty huddle.
@@ -400,6 +406,7 @@ export class Keeper {
       return;
     }
 
+    current.lastSeenAt = askedAt;
     this.store.setState("last_check_at", String(askedAt));
     const leaveAt = askedAt - lastCheckAt > 2 * checkEveryMs ? lastCheckAt : askedAt;
     const listed = new Set(ids);
@@ -414,8 +421,9 @@ export class Keeper {
     }
     for (const [id, at] of current.pendingLeaves)
       if (!listed.has(id) || askedAt - at >= watchEveryMs) current.pendingLeaves.delete(id);
-    if (!current.synced || changed) this.onChange?.();
+    const firstRoster = !current.synced;
     current.synced = true;
+    if (firstRoster || changed) this.onChange?.();
 
     if (listed.size >= 2) {
       if (this.toInvite.size) void this.invite(callId);
@@ -452,9 +460,11 @@ export class Keeper {
     if (revision !== current.revision) return;
     if (this.toInvite.size) void this.invite(callId);
     // Only consult the database on roster changes and checks, never per video frame.
-    const now = Date.now();
-    const start = now - this.store.runningTime(callId, this.botId, now).elapsed;
-    current.media?.setCamera(listed.size === 1 ? () => Date.now() - start : undefined);
+    if (listed.size === 1) {
+      const now = Date.now();
+      const start = now - this.store.runningTime(callId, this.botId, now).elapsed;
+      current.media?.setCamera(() => Date.now() - start);
+    } else current.media?.setCamera(undefined);
 
     // Slack only counts the bot once its audio is connected. Not being listed
     // twice in a row, well after connecting, means the connection quietly died.
@@ -532,10 +542,13 @@ export class Keeper {
    * Records a huddle as over and queues invites for the opted-in people who
    * were still in it when it ended, or left just before.
    */
-  private settle(callId: string, endedAt: number, reason: string) {
+  private settle(callId: string, endedAt: number, reason: string, pendingLeaves?: Map<string, number>) {
     const stillIn = this.others(callId);
     const leftJustBefore = this.store.leftSince(callId, this.botId, endedAt - endSlackMs);
-    for (const userId of this.store.openParticipants(callId)) this.markLeave(callId, userId, "end", endedAt);
+    for (const userId of this.store.openParticipants(callId)) {
+      const leftAt = pendingLeaves?.get(userId);
+      this.markLeave(callId, userId, leftAt === undefined ? "end" : "realtime", Math.min(leftAt ?? endedAt, endedAt));
+    }
     this.store.endHuddle(callId, endedAt, reason);
     const recent = Date.now() - endedAt <= inviteWithinMs;
     const invite = recent

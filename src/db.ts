@@ -17,6 +17,8 @@ const resetAfterMs = 60_000;
  */
 export class Store {
   readonly db: Database;
+  // An open streak grows at exactly one second per second between roster changes.
+  private running?: { callId: string; botId: string; at: number; elapsed: number };
 
   constructor(dir: string) {
     mkdirSync(dir, { recursive: true });
@@ -80,6 +82,7 @@ export class Store {
 
   /** Marks a huddle over and closes everyone's open sessions in it. */
   endHuddle(callId: string, at: number, reason: string) {
+    this.running = undefined;
     this.db.transaction(() => {
       this.db
         .query("UPDATE huddles SET ended_at = ?, end_reason = ? WHERE call_id = ? AND ended_at IS NULL")
@@ -131,6 +134,7 @@ export class Store {
   }
 
   join(callId: string, userId: string, at: number, source: Source) {
+    this.running = undefined;
     this.db.transaction(() => {
       this.db
         .query("INSERT INTO presence (call_id, user_id, kind, at, source) VALUES (?, ?, 'join', ?, ?)")
@@ -142,6 +146,7 @@ export class Store {
   }
 
   leave(callId: string, userId: string, at: number, source: Source) {
+    this.running = undefined;
     this.db.transaction(() => {
       this.db
         .query("INSERT INTO presence (call_id, user_id, kind, at, source) VALUES (?, ?, 'leave', ?, ?)")
@@ -169,6 +174,9 @@ export class Store {
    * can contribute open sessions (an old room may still need settling).
    */
   runningTime(callId: string, botId: string, now = Date.now()) {
+    const cached = this.running;
+    if (cached && cached.callId === callId && cached.botId === botId && now >= cached.at)
+      return { elapsed: cached.elapsed + now - cached.at, resetsAt: undefined };
     const stays = this.db.query<{ joined_at: number; left_at: number | null }, [string, string]>(
       `SELECT joined_at, left_at FROM sessions
        WHERE user_id != ? AND (left_at IS NOT NULL OR call_id = ?)
@@ -186,6 +194,7 @@ export class Store {
       elapsed += Math.max(0, Math.min(start, end) - joined_at);
       start = Math.min(start, joined_at);
     }
+    if (!first && resetsAt === undefined) this.running = { callId, botId, at: now, elapsed };
     return { elapsed, resetsAt };
   }
 
