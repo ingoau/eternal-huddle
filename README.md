@@ -10,7 +10,7 @@ Slack ends every huddle after about a day. When that happens, the bot starts the
 - **Camera:** when just one person is there, the bot shows a live timer and a warning on its camera tile. The tile stops when the person leaves or somebody else joins. It uses generated video, with no microphone or screen share.
 - **Running time:** counts time with at least one person present, excluding the keeper. Empty periods pause it. It resets after 60 continuous seconds empty, including between Slack huddles. The timer uses the saved sessions, so restarting the bot doesn't clear it. The all-time stats and per-room join count are separate.
 - **Same thread:** set `WEEKLY_FRESH_THREAD=true` to start the first new huddle after Monday midnight in a new thread (local time, set by `TZ`). Otherwise the bot reuses the saved thread until Slack deletes it. Slack may delete empty threads, and the bot won't post a placeholder reply.
-- **Restarts:** a huddle that has had at least 10 joins and nobody but the bot in it for 10 minutes is restarted, so it starts fresh. Slack caps a huddle at 250 joins.
+- **Restarts:** after 10 human joins, an empty huddle restarts once the bot has been alone for 10 minutes. The same idle rule applies at 240 total joins including the bot's reconnects, to leave room before Slack's 250-join limit.
 - **Opt-in by DM:** `in`, `out` and `me`.
 - **Logging:** every event goes to `data/logs/events.jsonl`. Every join and leave, the bot's own included, goes to SQLite (`data/eternal-huddle.sqlite`).
 - **Leaderboard:** a pinned message in the channel, updated on participant changes, timer resets and every 5 minutes. Each new huddle gets it posted again (and the old one deleted), so it stays at the bottom of the channel, right under the huddle.

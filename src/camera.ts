@@ -2,7 +2,7 @@ import { createCanvas } from "@napi-rs/canvas";
 import { spawn } from "node:child_process";
 
 // A square camera tile, with all the text in the middle for clients that crop it.
-export const cameraFormat = { width: 640, height: 640, fps: 2, maxKbps: 480 };
+export const cameraFormat = { width: 640, height: 640, fps: 5, maxKbps: 480 };
 
 export function clockText(ms: number) {
   const seconds = Math.floor(Math.max(0, ms) / 1000);
@@ -60,7 +60,7 @@ export function startCamera(
     "-s", `${width}x${height}`, "-framerate", String(fps), "-i", "pipe:0",
     "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", "-profile:v", "baseline",
     "-level", "3.1", "-preset", "veryfast", "-tune", "zerolatency",
-    "-maxrate", maxKbps + "k", "-bufsize", maxKbps + "k", "-g", String(fps),
+    "-maxrate", maxKbps + "k", "-bufsize", maxKbps + "k", "-g", String(fps * 2),
     "-x264-params", "aud=1:repeat-headers=1:scenecut=0", "-f", "h264", "pipe:1",
   ], { stdio: ["pipe", "pipe", "inherit"] });
   let pending = Buffer.alloc(0);
@@ -108,7 +108,7 @@ export function startCamera(
       const end = pending.indexOf(delimiter, delimiter.length);
       if (end === -1) break;
       try {
-        send(pending.subarray(0, end));
+        send(pending.subarray(delimiter.length + 1, end));
       } catch (error) {
         return fail(error);
       }
@@ -118,4 +118,96 @@ export function startCamera(
   });
   tick();
   return stop;
+}
+
+export class CameraDeclined extends Error {}
+
+type SendPicture = (picture: Buffer) => void;
+
+/** Keep a single negotiation in flight. Camera failures never take down audio. */
+export function cameraController(
+  negotiate: (enabled: boolean) => Promise<SendPicture | undefined>,
+  report: (error: unknown) => void,
+  open = startCamera,
+  baseDelay = 15_000,
+) {
+  let elapsed: (() => number) | undefined;
+  let stopFeed: (() => void) | undefined;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  let changing = false;
+  let closed = false;
+  let enabled = false;
+  let blocked = false;
+  let failures = 0;
+
+  function stop() {
+    stopFeed?.();
+    stopFeed = undefined;
+  }
+
+  function failed(error: unknown) {
+    if (closed) return;
+    stop();
+    report(error);
+    // A view-only answer is definitive for this request. Bound retries for
+    // other failures because each new offer needs a native track wrapper.
+    if (error instanceof CameraDeclined || failures >= 6) {
+      blocked = true;
+      return;
+    }
+    const delay = Math.min(300_000, baseDelay * 2 ** failures++);
+    retry = setTimeout(() => {
+      retry = undefined;
+      void sync();
+    }, delay);
+  }
+
+  async function sync() {
+    if (changing || closed || blocked || retry) return;
+    changing = true;
+    try {
+      while (!closed && !retry && !blocked && (enabled !== Boolean(elapsed) || (elapsed && !stopFeed))) {
+        const target = Boolean(elapsed);
+        try {
+          const write = await negotiate(target);
+          if (closed) return;
+          enabled = target;
+          if (!target || !elapsed) continue;
+          if (!write) throw new Error("No camera sender");
+          const started = Date.now();
+          const stopEncoder = open(() => elapsed!(), write, (error) => {
+            if (Date.now() - started > 60_000) failures = 0;
+            failed(error);
+          });
+          if (retry || blocked || closed) stopEncoder();
+          else stopFeed = stopEncoder;
+        } catch (error) {
+          if (error instanceof CameraDeclined) enabled = false;
+          if (target === Boolean(elapsed)) failed(error);
+        }
+      }
+    } finally {
+      changing = false;
+    }
+  }
+
+  return {
+    setCamera(timer: (() => number) | undefined) {
+      if (closed) return;
+      if (Boolean(timer) !== Boolean(elapsed)) {
+        clearTimeout(retry);
+        retry = undefined;
+        failures = 0;
+        blocked = false;
+      }
+      elapsed = timer;
+      if (!timer) stop();
+      void sync();
+    },
+    close() {
+      closed = true;
+      clearTimeout(retry);
+      stop();
+    },
+  };
 }

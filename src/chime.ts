@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import nodeDataChannel from "node-datachannel";
 import protobuf from "protobufjs";
-import { cameraFormat, startCamera } from "./camera.ts";
+import { CameraDeclined, cameraController, cameraFormat } from "./camera.ts";
 import { errorMessage, log } from "./log.ts";
 
 // A huddle's audio runs on an Amazon Chime meeting. Slack only lists someone
@@ -303,7 +303,7 @@ export async function connectMedia(
       const videoAnswer = answer.split(/(?=^m=)/m).find((section) => section.startsWith("m=video"));
       const payload = videoAnswer?.match(/a=rtpmap:(\d+) H264\/90000/i)?.[1];
       if (video && (ack.duplex === "RX" || !payload || /^(m=video 0 |a=inactive|a=sendonly)/m.test(videoAnswer!)))
-        throw new Error("Chime declined camera video");
+        throw new CameraDeclined("Chime declined camera video");
       return Number(payload);
     }
     await subscribe(offer, false);
@@ -313,7 +313,15 @@ export async function connectMedia(
 
     // As in HuddleFM, replace the video description under the same MID and
     // re-subscribe without disturbing the silent audio connection.
-    let videoRtp: { payload: number; config: InstanceType<typeof nodeDataChannel.RtpPacketizationConfig> } | undefined;
+    let leaving = false;
+    function packetize(payload: number) {
+      const config = new nodeDataChannel.RtpPacketizationConfig(videoSsrc, "eternal-huddle", payload, 90_000);
+      const packetizer = new nodeDataChannel.H264RtpPacketizer("StartSequence", config, 1100);
+      packetizer.addToChain(new nodeDataChannel.RtcpSrReporter(config));
+      packetizer.addToChain(new nodeDataChannel.RtcpNackResponder());
+      return { payload, config, packetizer };
+    }
+    let videoRtp: ReturnType<typeof packetize> | undefined;
     const changeVideo = async (enabled: boolean) => {
       const track = addVideo(enabled);
       const local = new Promise<string>((resolve) => {
@@ -326,14 +334,9 @@ export async function connectMedia(
       if (over || leaving) return;
       const payload = await subscribe(sdp, enabled);
       if (!enabled || over || leaving) return;
-      // Preserve the sequence number for this SSRC across off/on cycles.
-      if (videoRtp?.payload !== payload) {
-        videoRtp = { payload, config: new nodeDataChannel.RtpPacketizationConfig(videoSsrc, "eternal-huddle", payload, 90_000) };
-      }
-      const rtp = videoRtp.config;
-      const packetizer = new nodeDataChannel.H264RtpPacketizer("StartSequence", rtp, 1100);
-      packetizer.addToChain(new nodeDataChannel.RtcpSrReporter(rtp));
-      packetizer.addToChain(new nodeDataChannel.RtcpNackResponder());
+      // Preserve sequence numbers and RTCP sender counters across off/on cycles.
+      if (videoRtp?.payload !== payload) videoRtp = packetize(payload);
+      const { config: rtp, packetizer } = videoRtp;
       track.setMediaHandler(packetizer);
       const openedAt = Date.now();
       return (picture: Buffer) => {
@@ -346,47 +349,21 @@ export async function connectMedia(
       };
     };
 
-    let leaving = false;
-    let elapsed: (() => number) | undefined;
-    let stopFeed: (() => void) | undefined;
-    let retry: ReturnType<typeof setTimeout> | undefined;
-    let changing = false;
-    let videoEnabled = false;
-    const retryCamera = (error: unknown) => {
-      if (over || leaving) return;
-      log("camera.failed", { error: errorMessage(error) });
-      stopFeed?.();
-      stopFeed = undefined;
-      clearTimeout(retry);
-      retry = setTimeout(() => {
-        retry = undefined;
-        void syncCamera();
-      }, 15_000);
-    };
-    async function syncCamera() {
-      if (changing || over || leaving || retry) return;
-      changing = true;
+    const camera = cameraController(async (enabled) => {
       try {
-        while (!over && !leaving && (Boolean(elapsed) !== videoEnabled || (elapsed && !stopFeed))) {
-          const enabled = Boolean(elapsed);
-          const write = await changeVideo(enabled);
-          videoEnabled = enabled;
-          if (over || leaving) return;
-          if (write && elapsed) stopFeed = startCamera(() => elapsed!(), write, retryCamera);
-        }
+        return await changeVideo(enabled);
       } catch (error) {
+        // The timed-out ACK listener is removed by wait(). Roll back before
+        // the controller retries with a fresh offer on the same audio session.
         try {
           if (!over && peer?.signalingState() === "have-local-offer") peer.setLocalDescription("rollback");
         } catch {}
-        retryCamera(error);
-      } finally {
-        changing = false;
+        throw error;
       }
-    }
+    }, (error) => log("camera.failed", { error: errorMessage(error) }));
     stopCamera = () => {
       leaving = true;
-      clearTimeout(retry);
-      stopFeed?.();
+      camera.close();
     };
 
     let pingId = 0;
@@ -402,15 +379,7 @@ export async function connectMedia(
     );
 
     return {
-      setCamera(timer: (() => number) | undefined) {
-        if (leaving || over) return;
-        elapsed = timer;
-        if (!timer) {
-          stopFeed?.();
-          stopFeed = undefined;
-        }
-        void syncCamera();
-      },
+      setCamera: camera.setCamera,
       /** Leaves the meeting properly, so Slack sees the bot go at once. */
       async leave() {
         if (over) return;

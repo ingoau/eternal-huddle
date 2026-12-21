@@ -75,9 +75,16 @@ export class Store {
   addHuddle(callId: string, channelId: string, threadTs: string | undefined, startedAt: number) {
     this.db
       .query(
-        "INSERT INTO huddles (call_id, channel_id, thread_ts, started_at) VALUES (?, ?, ?, ?) ON CONFLICT (call_id) DO NOTHING",
+        `INSERT INTO huddles (call_id, channel_id, thread_ts, started_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT (call_id) DO UPDATE SET thread_ts = coalesce(excluded.thread_ts, huddles.thread_ts)`,
       )
       .run(callId, channelId, threadTs ?? null, startedAt);
+  }
+
+  threadFor(callId: string) {
+    return this.db.query<{ thread_ts: string | null }, [string]>(
+      "SELECT thread_ts FROM huddles WHERE call_id = ?",
+    ).get(callId)?.thread_ts ?? undefined;
   }
 
   /** Marks a huddle over and closes everyone's open sessions in it. */
@@ -198,14 +205,14 @@ export class Store {
     return { elapsed, resetsAt };
   }
 
-  /** How many times people other than `botId` have joined a huddle. */
-  joinCount(callId: string, botId: string) {
+  /** Exclude the bot from displayed counts, but include it for Slack's join limit. */
+  joinCount(callId: string, botId?: string) {
     return (
       this.db
-        .query<{ n: number }, [string, string]>(
-          "SELECT count(*) AS n FROM presence WHERE call_id = ? AND kind = 'join' AND user_id != ?",
+        .query<{ n: number }, [string, string | null]>(
+          "SELECT count(*) AS n FROM presence WHERE call_id = ? AND kind = 'join' AND user_id IS NOT ?",
         )
-        .get(callId, botId)?.n ?? 0
+        .get(callId, botId ?? null)?.n ?? 0
     );
   }
 

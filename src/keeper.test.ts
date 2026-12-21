@@ -30,6 +30,12 @@ function fixture() {
     people: [] as unknown[],
     missingThread: false,
     missingRoom: false,
+    replyChecks: 0,
+    threadError: false,
+    returnedThread: undefined as string | undefined,
+    joinGate: undefined as Promise<void> | undefined,
+    inviteGate: undefined as Promise<void> | undefined,
+    inviteFailures: 0,
     camera: undefined as (() => number) | undefined,
     connected: false,
     checks: 0,
@@ -42,13 +48,16 @@ function fixture() {
     async call(method: string, fields: Record<string, string> = {}) {
       switch (method) {
         case "conversations.replies":
+          state.replyChecks++;
+          if (state.threadError) throw new SlackError(method, "ratelimited");
           if (state.missingThread) throw new SlackError(method, "thread_not_found");
           return {};
         case "rooms.join":
           joins.push(fields.thread_ts);
+          await state.joinGate;
           return {
             call: { call_id: state.call, free_willy: { meeting: {}, attendee: {} } },
-            huddle: { thread_root_ts: fields.thread_ts ?? "2.0" },
+            huddle: { thread_root_ts: state.returnedThread ?? fields.thread_ts ?? "2.0" },
           };
         case "screenhero.rooms.info": {
           state.checks++;
@@ -59,6 +68,8 @@ function fixture() {
         }
         case "rooms.notifyMember":
           invites.push(fields.user_id!);
+          await state.inviteGate;
+          if (state.inviteFailures-- > 0) throw new SlackError(method, "ratelimited");
           return {};
         default:
           throw new Error(method);
@@ -223,3 +234,115 @@ for (const [mode, rotate, missing] of [
     expect(store.getState("thread_ts")).toBe(rotate || missing ? "2.0" : "1.0");
   });
 }
+
+test("overlapping checks never double-ring a queued invite and retry a failed request", async () => {
+  const { state, store, keeper, start, invites } = fixture();
+  const gate = Promise.withResolvers<void>();
+  state.inviteGate = gate.promise;
+  state.inviteFailures = 1;
+  state.call = "R2";
+  store.addHuddle("R1", config.channelId, "1.0", Date.now() - 30_000);
+  for (const id of ["A", "B"]) {
+    store.join("R1", id, Date.now() - 15_000, "poll");
+    store.setOptIn(id, true);
+  }
+  state.nextCheck = Promise.resolve({ room: { has_ended: true, date_end: Date.now() / 1000 } });
+  start();
+  await until(() => invites.length === 1);
+  await keeper.check();
+  expect(invites).toHaveLength(1);
+  gate.resolve();
+  await until(() => invites.length === 2);
+  await keeper.check();
+  await keeper.check();
+  expect(invites).toHaveLength(3);
+  expect(new Set(invites).size).toBe(2);
+  expect(invites[2]).toBe(invites[0]);
+});
+
+test("thread lookup errors keep the saved root and running rejoins use Slack's actual room thread", async () => {
+  const { state, store, keeper, start, joins } = fixture();
+  store.setState("thread_ts", "1.0");
+  state.threadError = true;
+  state.returnedThread = "3.0";
+  start();
+  await until(() => state.connected);
+  expect(joins).toEqual(["1.0"]);
+  expect(store.threadFor("R1")).toBe("3.0");
+  state.people = ["A", "B"];
+  await keeper.check();
+  config.weeklyFreshThread = true;
+  store.setState("thread_started_at", "1");
+  state.people = ["A"];
+  await keeper.check();
+  expect(joins).toEqual(["1.0", "3.0"]);
+  expect(state.replyChecks).toBe(1);
+});
+
+test("an end event racing a rejoin does not discard the replacement credentials", async () => {
+  const { state, store, keeper, start, joins } = fixture();
+  store.addHuddle("R1", config.channelId, "1.0", Date.now() - 100_000);
+  state.people = ["A", "B"];
+  start();
+  await until(() => keeper.callId === "R1");
+  const gate = Promise.withResolvers<void>();
+  state.joinGate = gate.promise;
+  state.people = [];
+  state.call = "R2";
+  const checking = keeper.check();
+  await until(() => joins.length > 0);
+  keeper.onEvent({ type: "sh_room_update", call_id: "R1", room: { has_ended: true } });
+  gate.resolve();
+  await checking;
+  await until(() => keeper.callId === "R2");
+  expect(joins).toEqual(["1.0"]);
+  expect(state.connected).toBe(true);
+});
+
+test("a late join event cannot create a phantom session or hide the warning", async () => {
+  const { state, store, keeper, start, event } = fixture();
+  state.people = ["A"];
+  start();
+  await until(() => !!state.camera);
+  const camera = state.camera;
+  event("sh_room_join", "B");
+  expect(state.camera).toBe(camera);
+  await keeper.check();
+  expect(store.joinCount("R1", bot)).toBe(1);
+  expect(store.joinCount("R1")).toBe(2);
+  expect(state.camera).toBeDefined();
+});
+
+test("a transient roster failure outside the call preserves the room until a successful check", async () => {
+  const { state, store, keeper, joins, start } = fixture();
+  store.addHuddle("R1", config.channelId, "1.0", Date.now());
+  state.people = ["A", "B"];
+  start();
+  await until(() => keeper.callId === "R1");
+  state.nextCheck = Promise.reject(new SlackError("screenhero.rooms.info", "rooms_unavailable"));
+  await expect(keeper.check()).rejects.toThrow("rooms_unavailable");
+  expect(store.openParticipants("R1").sort()).toEqual(["A", "B"]);
+  expect(joins).toHaveLength(0);
+  state.people = ["B"];
+  await keeper.check();
+  expect(joins).toEqual(["1.0"]);
+  expect(state.camera).toBeDefined();
+});
+
+test("the idle restart safety margin includes the keeper's reconnects", async () => {
+  const { state, store, start } = fixture();
+  const past = Date.now() - config.restartIdleMs - 60_000;
+  store.addHuddle("R1", config.channelId, "1.0", past);
+  store.join("R1", "A", past, "poll");
+  store.leave("R1", "A", past + 1_000, "poll");
+  store.db.transaction(() => {
+    for (let i = 0; i < 238; i++) {
+      store.join("R1", bot, past + i, "self");
+      store.leave("R1", bot, past + i + 1, "self");
+    }
+  })();
+  start();
+  await until(() => state.leaves === 1);
+  expect(store.joinCount("R1", bot)).toBe(1);
+  expect(store.joinCount("R1")).toBe(240);
+});

@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { connectMedia, type MediaConnection, type MediaEnd } from "./chime.ts";
 import { config } from "./config.ts";
 import type { Source, Store } from "./db.ts";
@@ -7,6 +8,8 @@ import { SlackError, type Slack, type SlackResponse } from "./slack.ts";
 /** How often Slack is asked who is in the huddle, to catch what realtime missed. */
 const checkEveryMs = 30_000;
 const watchEveryMs = 5_000;
+/** Allow for a few more reconnects before Slack's 250-join cap. */
+const nearJoinLimit = 240;
 /** How long after connecting Slack may take to list the bot as a participant. */
 const listGraceMs = 60_000;
 /** People who left this soon before a huddle ended count as still in it. */
@@ -45,6 +48,9 @@ type Current = {
   ready: boolean;
   synced: boolean;
   pendingLeaves: Map<string, number>;
+  pendingJoins: Map<string, number>;
+  joining?: Promise<SlackResponse>;
+  inviting?: boolean;
   over: PromiseWithResolvers<Outcome>;
 };
 
@@ -87,10 +93,22 @@ export function weekStart(ms: number) {
 export class Keeper {
   private current?: Current;
   /** Opted-in people to ring once the bot is in the next huddle. */
-  private toInvite = new Set<string>();
+  private toInvite = new Map<string, { expires: number; attempts: number }>();
   /** The room ended between an outside check and rooms.join. Reuse that join. */
   private pendingJoin?: SlackResponse;
-  private stopped = false;
+  private shutdown = new AbortController();
+
+  private get stopped() {
+    return this.shutdown.signal.aborted;
+  }
+
+  private async pause(ms: number) {
+    try {
+      await delay(ms, undefined, { signal: this.shutdown.signal });
+    } catch (error) {
+      if (!this.stopped) throw error;
+    }
+  }
   onChange?: () => void;
 
   constructor(
@@ -129,13 +147,13 @@ export class Keeper {
           if (current.media) this.markLeave(current.callId, this.botId, "self");
         }
       }
-      if (!this.stopped) await Bun.sleep(waitMs);
+      if (!this.stopped) await this.pause(waitMs);
     }
   }
 
   /** Stops without leaving the huddle, so a restart drops straight back in. */
   stop() {
-    this.stopped = true;
+    this.shutdown.abort();
     const current = this.current;
     if (!current) return;
     current.media?.close();
@@ -162,11 +180,11 @@ export class Keeper {
   }
 
   /** The thread the next huddle should start in, or undefined to start a new one in the channel. */
-  private async chooseThread(running: boolean) {
+  private async chooseThread() {
     const threadTs = this.store.getState("thread_ts");
     if (!threadTs) return undefined;
     const startedAt = Number(this.store.getState("thread_started_at")) || 0;
-    if (config.weeklyFreshThread && !running && startedAt < weekStart(Date.now())) {
+    if (config.weeklyFreshThread && startedAt < weekStart(Date.now())) {
       log("thread.rotating", { threadTs, reason: "new week" });
       return undefined;
     }
@@ -178,7 +196,8 @@ export class Keeper {
         log("thread.missing", { threadTs, error: error.code });
         return undefined;
       }
-      throw error;
+      log("thread.check_failed", { threadTs, error: errorMessage(error) });
+      return threadTs;
     }
   }
 
@@ -193,8 +212,10 @@ export class Keeper {
     log("thread.chosen", { threadTs });
   }
 
-  private async joinRoom(running: boolean) {
-    const threadTs = await this.chooseThread(running);
+  private async joinRoom(runningCallId?: string) {
+    const threadTs = runningCallId
+      ? this.store.threadFor(runningCallId) ?? this.store.getState("thread_ts")
+      : await this.chooseThread();
     const joined = await this.slack.call("rooms.join", {
       channel_id: config.channelId,
       ...(threadTs ? { thread_ts: threadTs } : {}),
@@ -212,12 +233,12 @@ export class Keeper {
     const huddleThreadTs = typeof rootTs === "string" && rootTs && rootTs !== noThread ? rootTs : undefined;
     if (!huddleThreadTs) {
       log("thread.none", { callId, asked: threadTs });
-    } else if (!threadTs && huddleThreadTs !== this.store.getState("thread_ts")) this.adoptThread(huddleThreadTs);
+    } else if (huddleThreadTs !== this.store.getState("thread_ts")) this.adoptThread(huddleThreadTs);
 
     const startedAt = Number(joined.huddle?.date_start) > 0 ? Number(joined.huddle.date_start) * 1000 : Date.now();
     this.store.addHuddle(callId, config.channelId, huddleThreadTs, startedAt);
     // Settled by mistake earlier (e.g. Slack briefly did not know it): it is running after all.
-    if (this.store.isEnded(callId)) {
+    if (callId !== runningCallId && this.store.isEnded(callId)) {
       log("huddle.reopened", { callId });
       this.store.reopenHuddle(callId);
     }
@@ -248,12 +269,13 @@ export class Keeper {
   private async keepOne(): Promise<{ waitMs: number; healthy: boolean }> {
     const known = this.pendingJoin ? undefined : await this.settleOldHuddles();
     if (this.stopped) return { waitMs: 0, healthy: true };
-    const joined = this.pendingJoin ?? (known ? undefined : await this.joinRoom(false));
+    const joined = this.pendingJoin ?? (known ? undefined : await this.joinRoom());
     this.pendingJoin = undefined;
     const callId = known ?? String(joined!.call.call_id);
     const current: Current = {
       callId, connectedAt: Date.now(), done: false, missedChecks: 0, goneChecks: 0,
       checkAgain: false, checkedAt: 0, revision: 0, ready: false, synced: false, pendingLeaves: new Map(),
+      pendingJoins: new Map(),
       lastSeenAt: (known && Number(this.store.getState("last_check_at"))) || Date.now(),
       over: Promise.withResolvers<Outcome>(),
     };
@@ -267,7 +289,8 @@ export class Keeper {
     current.ready = true;
     this.requestCheck();
     const timer = setInterval(() => {
-      const interval = current.media && !current.pendingLeaves.size && !current.goneChecks ? checkEveryMs : watchEveryMs;
+      const stable = current.media && !current.pendingLeaves.size && !current.pendingJoins.size && !current.goneChecks;
+      const interval = stable ? checkEveryMs : watchEveryMs;
       if (!current.checking && Date.now() - current.checkedAt >= interval) this.requestCheck();
     }, watchEveryMs);
     const outcome = await current.over.promise;
@@ -285,11 +308,15 @@ export class Keeper {
           this.pendingJoin = outcome.joined;
           this.settle(callId, Date.now(), outcome.reason, current.pendingLeaves);
           return { waitMs: 0, healthy };
-        case "ended":
+        case "ended": {
           current.media?.close();
           this.markLeave(callId, this.botId, "end");
           this.settle(callId, outcome.endedAt ?? Date.now(), outcome.reason, current.pendingLeaves);
+          // A concurrent rejoin may have already started the replacement.
+          const next = await current.joining?.catch(() => undefined);
+          if (next && next.call.call_id !== callId) this.pendingJoin = next;
           return { waitMs: 1_000, healthy };
+        }
         case "restart":
           // Slack ends a huddle once its last person leaves. Joining again
           // before then would land back in the old one.
@@ -346,13 +373,13 @@ export class Keeper {
     current.lastSeenAt = Date.now();
     if (type === "sh_room_join") {
       current.pendingLeaves.delete(userId);
-      this.markJoin(current.callId, userId, "realtime");
-      if (this.others(current.callId).length > 1) current.media?.setCamera(undefined);
-      this.onChange?.();
+      // Late events and a second device must not create phantom sessions.
+      if (!current.pendingJoins.has(userId)) current.pendingJoins.set(userId, current.lastSeenAt);
     } else {
       // Slack sends a leave per connection. Wait for the roster before
       // closing a session, but keep the event time for the 60-second cutoff.
-      current.pendingLeaves.set(userId, Date.now());
+      current.pendingJoins.delete(userId);
+      current.pendingLeaves.set(userId, current.lastSeenAt);
     }
     this.requestCheck();
   }
@@ -413,7 +440,12 @@ export class Keeper {
     listed.delete(this.botId);
     const previous = this.others(callId);
     const changed = previous.length !== listed.size || previous.some((id) => !listed.has(id));
-    for (const userId of listed) this.markJoin(callId, userId, "poll", askedAt);
+    for (const userId of listed) {
+      const joinedAt = current.pendingJoins.get(userId);
+      this.markJoin(callId, userId, joinedAt === undefined ? "poll" : "realtime", joinedAt ?? askedAt);
+    }
+    for (const [id, at] of current.pendingJoins)
+      if (listed.has(id) || askedAt - at >= watchEveryMs) current.pendingJoins.delete(id);
     for (const userId of previous) {
       if (listed.has(userId)) continue;
       const leftAt = current.pendingLeaves.get(userId);
@@ -426,7 +458,7 @@ export class Keeper {
     if (firstRoster || changed) this.onChange?.();
 
     if (listed.size >= 2) {
-      if (this.toInvite.size) void this.invite(callId);
+      if (this.toInvite.size) void this.invite(current);
       const media = current.media;
       if (media) {
         current.media = undefined; // Ignore disconnect callbacks caused by this intentional leave.
@@ -443,8 +475,10 @@ export class Keeper {
     }
     if (!current.media) {
       try {
-        const joined = await this.joinRoom(true);
+        current.joining = this.joinRoom(callId);
+        const joined = await current.joining;
         if (current.done) return;
+        current.joining = undefined;
         if (joined.call.call_id !== callId) {
           this.finish(current, { kind: "replaced", reason: "room changed while rejoining", joined });
           return;
@@ -458,7 +492,7 @@ export class Keeper {
       }
     }
     if (revision !== current.revision) return;
-    if (this.toInvite.size) void this.invite(callId);
+    if (this.toInvite.size) void this.invite(current);
     // Only consult the database on roster changes and checks, never per video frame.
     if (listed.size === 1) {
       const now = Date.now();
@@ -476,8 +510,9 @@ export class Keeper {
     current.missedChecks = 0;
 
     // The restart rule: enough joins, and nobody but the bot for a while.
-    const joins = this.store.joinCount(callId, this.botId);
-    if (joins < config.restartMinJoins || this.others(callId).length) return;
+    if (listed.size) return;
+    const joins = this.store.joinCount(callId);
+    if (joins < nearJoinLimit && this.store.joinCount(callId, this.botId) < config.restartMinJoins) return;
     const aloneSince = this.store.lastLeaveAt(callId, this.botId);
     if (aloneSince !== undefined && Date.now() - aloneSince >= config.restartIdleMs)
       this.finish(current, {
@@ -503,8 +538,9 @@ export class Keeper {
   }
 
   private async waitForEnd(callId: string) {
-    for (let i = 0; i < 12; i++) {
-      await Bun.sleep(5_000);
+    for (let i = 0; i < 12 && !this.stopped; i++) {
+      await this.pause(5_000);
+      if (this.stopped) return;
       let room: SlackResponse | undefined;
       try {
         room = await this.roomInfo(callId);
@@ -554,27 +590,36 @@ export class Keeper {
     const invite = recent
       ? [...new Set([...stillIn, ...leftJustBefore])].filter((id) => this.store.isOptedIn(id))
       : [];
-    for (const id of invite) this.toInvite.add(id);
+    for (const id of invite) this.toInvite.set(id, { attempts: 0, expires: endedAt + inviteWithinMs });
     log("huddle.ended", { callId, reason, endedAt: new Date(endedAt).toISOString(), stillIn, invite });
   }
 
   /** Rings the queued people into the huddle the bot is now in. */
-  private async invite(callId: string) {
-    const here = new Set(this.store.openParticipants(callId));
-    for (const userId of [...this.toInvite]) {
-      if (this.current?.callId !== callId || this.current.done) return;
-      this.toInvite.delete(userId);
-      if (here.has(userId) || !this.store.isOptedIn(userId)) continue;
-      try {
-        await this.slack.call("rooms.notifyMember", {
-          channel_id: config.channelId,
-          user_id: userId,
-          _x_reason: "huddle-notify-member",
-        });
-        log("invite.sent", { callId, userId });
-      } catch (error) {
-        log("invite.failed", { callId, userId, error: errorMessage(error) });
+  private async invite(current: Current) {
+    if (current.inviting) return;
+    current.inviting = true;
+    const { callId } = current;
+    try {
+      for (const [userId, invitation] of [...this.toInvite]) {
+        if (current.done) return;
+        this.toInvite.delete(userId);
+        if (invitation.expires <= Date.now() || this.store.openParticipants(callId).includes(userId)
+          || !this.store.isOptedIn(userId)) continue;
+        try {
+          await this.slack.call("rooms.notifyMember", {
+            channel_id: config.channelId,
+            user_id: userId,
+            _x_reason: "huddle-notify-member",
+          });
+          log("invite.sent", { callId, userId });
+        } catch (error) {
+          // A later check retries, unless the person joined, opted out or the room ended.
+          if (!current.done && ++invitation.attempts < 3) this.toInvite.set(userId, invitation);
+          log("invite.failed", { callId, userId, error: errorMessage(error) });
+        }
       }
+    } finally {
+      current.inviting = false;
     }
   }
 }
