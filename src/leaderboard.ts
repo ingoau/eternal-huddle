@@ -24,6 +24,7 @@ const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one :
 export class Leaderboard {
   private names = new Map<string, { name: string; at: number }>();
   private queue: Promise<void> = Promise.resolve();
+  private resetTimer?: ReturnType<typeof setTimeout>;
 
   constructor(
     private slack: Slack,
@@ -47,7 +48,7 @@ export class Leaderboard {
     const callId = this.keeper.callId;
     const ts = this.store.getState("leaderboard_ts");
     const postedFor = this.store.getState("leaderboard_call_id");
-    // A new message only ever goes right under a huddle the bot is in.
+    // Keep editing the same message when the bot steps out of a live room.
     if (!ts && !callId) return;
     const text = await this.text(callId);
     if (callId && (!ts || callId !== postedFor)) return this.repost(text, callId, ts);
@@ -106,11 +107,13 @@ export class Leaderboard {
     const lines: string[] = [];
 
     const totals = this.store.totals(botId, now);
+    clearTimeout(this.resetTimer);
     if (callId) {
+      const { elapsed, resetsAt } = this.store.runningTime(callId, botId, now);
+      if (resetsAt !== undefined) this.resetTimer = setTimeout(() => this.refresh(), resetsAt - now);
       const here = this.store.openParticipants(callId).filter((id) => id !== botId);
       const names = await Promise.all(here.map((id) => this.name(id)));
-      // How long the eternal huddle has been going, across every huddle.
-      if (totals.since) lines.push(`Running for ${duration(now - totals.since)}.`);
+      lines.push(`Running for ${duration(elapsed)}${resetsAt !== undefined ? " (paused)" : ""}.`);
       lines.push(`This huddle has had ${plural(this.store.joinCount(callId, botId), "join", "joins")}.`);
       if (names.length) lines.push(`In now: ${names.map(escape).join(", ")}`);
     } else {

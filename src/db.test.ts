@@ -55,3 +55,41 @@ test("opt-ins and state", () => {
   db.setState("thread_ts", "2.0");
   expect(db.getState("thread_ts")).toBe("2.0");
 });
+
+test("running time is the union of human stays, even when one spans several shorter stays", () => {
+  const db = store();
+  db.join("R1", bot, 0, "self");
+  expect(db.runningTime("R1", bot, 100_000)).toEqual({ elapsed: 0, resetsAt: undefined });
+  db.join("R1", "A", 100_000, "poll");
+  db.join("R1", "B", 110_000, "poll");
+  db.leave("R1", "B", 130_000, "poll");
+  db.join("R1", "B", 210_000, "poll");
+  db.leave("R1", "A", 215_000, "poll");
+  expect(db.runningTime("R1", bot, 250_000).elapsed).toBe(150_000);
+  db.leave("R1", "B", 260_000, "poll");
+  expect(db.runningTime("R1", bot, 319_999)).toEqual({ elapsed: 160_000, resetsAt: 320_000 });
+  expect(db.runningTime("R1", bot, 320_000)).toEqual({ elapsed: 0, resetsAt: undefined });
+  db.join("R1", "A", 320_000, "poll");
+  expect(db.runningTime("R1", bot, 321_000).elapsed).toBe(1_000);
+});
+
+test("short empty gaps pause across new rooms and process restarts, a full minute resets", () => {
+  const dir = mkdtempSync(join(tmpdir(), "eternal-huddle-"));
+  let db = new Store(dir);
+  db.addHuddle("R1", "C", "1.0", 0);
+  db.join("R1", "A", 2_000, "realtime");
+  db.endHuddle("R1", 92_000, "restarted");
+  db.addHuddle("R2", "C", "1.0", 95_000);
+  db.join("R2", bot, 95_000, "self");
+  db.db.close();
+  db = new Store(dir);
+  expect(db.runningTime("R2", bot, 151_999).elapsed).toBe(90_000);
+  db.join("R2", "B", 151_999, "poll");
+  db.leave("R2", "B", 161_999, "poll");
+  db.join("R2", "A", 170_000, "poll");
+  expect(db.runningTime("R2", bot, 172_000).elapsed).toBe(102_000);
+  db.endHuddle("R2", 180_000, "ended");
+  db.join("R3", "A", 240_000, "poll");
+  expect(db.runningTime("R3", bot, 241_000).elapsed).toBe(1_000);
+  db.db.close();
+});
