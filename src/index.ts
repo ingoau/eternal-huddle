@@ -25,8 +25,7 @@ const realtime = new Realtime(
 );
 realtime.start();
 const leaderboard = new Leaderboard(slack, store, keeper);
-// A new huddle gets the leaderboard posted again right under it.
-keeper.onJoined = () => leaderboard.refresh();
+keeper.onChange = () => leaderboard.refresh();
 leaderboard.start();
 
 let stopping = false;

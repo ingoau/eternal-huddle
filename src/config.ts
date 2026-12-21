@@ -27,8 +27,9 @@ export const config = {
   cookie: required("SLACK_XOXD"),
   /** The channel the huddle lives in. */
   channelId: required("CHANNEL_ID"),
-  /** Where Slack hosts the huddle's media. Nothing is streamed, so it hardly matters. */
+  /** Where Slack hosts the huddle's media. */
   region: optional("SLACK_HUDDLE_REGION") ?? "us-east-1",
+  weeklyFreshThread: optional("WEEKLY_FRESH_THREAD")?.toLowerCase() === "true",
   /**
    * Slack lets a huddle take 250 joins, rejoins included. A huddle that has
    * had at least this many joins (the bot's own not counted) and nobody but

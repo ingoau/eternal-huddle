@@ -3,6 +3,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 
 export type Source = "realtime" | "poll" | "self" | "end";
+const resetAfterMs = 60_000;
 
 /**
  * Everything the bot remembers, in SQLite. Times are Unix milliseconds.
@@ -48,6 +49,7 @@ export class Store {
     )`);
     this.db.run("CREATE INDEX IF NOT EXISTS sessions_user ON sessions (user_id)");
     this.db.run("CREATE INDEX IF NOT EXISTS sessions_open ON sessions (call_id, user_id, left_at)");
+    this.db.run("CREATE INDEX IF NOT EXISTS sessions_recent ON sessions (coalesce(left_at, 9223372036854775807) DESC)");
     this.db.run(`CREATE TABLE IF NOT EXISTS optins (
       user_id TEXT PRIMARY KEY,
       opted_in INTEGER NOT NULL,
@@ -123,7 +125,7 @@ export class Store {
   /** Huddles the bot never saw end, e.g. because it was stopped. */
   unfinishedHuddles() {
     return this.db
-      .query<{ call_id: string }, []>("SELECT call_id FROM huddles WHERE ended_at IS NULL")
+      .query<{ call_id: string }, []>("SELECT call_id FROM huddles WHERE ended_at IS NULL ORDER BY started_at DESC, rowid DESC")
       .all()
       .map((row) => row.call_id);
   }
@@ -145,7 +147,7 @@ export class Store {
         .query("INSERT INTO presence (call_id, user_id, kind, at, source) VALUES (?, ?, 'leave', ?, ?)")
         .run(callId, userId, at, source);
       this.db
-        .query("UPDATE sessions SET left_at = ? WHERE call_id = ? AND user_id = ? AND left_at IS NULL")
+        .query("UPDATE sessions SET left_at = max(joined_at, ?) WHERE call_id = ? AND user_id = ? AND left_at IS NULL")
         .run(at, callId, userId);
     })();
   }
@@ -158,6 +160,33 @@ export class Store {
       )
       .all(callId)
       .map((row) => row.user_id);
+  }
+
+  /**
+   * Walk backwards from the present, merging overlapping stays across room
+   * changes. Sorting by end time means even a long stay that began much earlier
+   * is counted before we decide a gap broke the streak. Only the current room
+   * can contribute open sessions (an old room may still need settling).
+   */
+  runningTime(callId: string, botId: string, now = Date.now()) {
+    const stays = this.db.query<{ joined_at: number; left_at: number | null }, [string, string]>(
+      `SELECT joined_at, left_at FROM sessions
+       WHERE user_id != ? AND (left_at IS NOT NULL OR call_id = ?)
+       ORDER BY coalesce(left_at, 9223372036854775807) DESC`,
+    );
+    let start = now;
+    let elapsed = 0;
+    let resetsAt: number | undefined;
+    let first = true;
+    for (const { joined_at, left_at } of stays.iterate(botId, callId)) {
+      const end = left_at ?? now;
+      if (start - end >= resetAfterMs) break;
+      if (first && left_at !== null) resetsAt = end + resetAfterMs;
+      first = false;
+      elapsed += Math.max(0, Math.min(start, end) - joined_at);
+      start = Math.min(start, joined_at);
+    }
+    return { elapsed, resetsAt };
   }
 
   /** How many times people other than `botId` have joined a huddle. */

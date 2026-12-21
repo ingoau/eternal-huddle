@@ -8,6 +8,7 @@
     "test": "bun test"
   },
   "dependencies": {
+    "@napi-rs/canvas": "1.2.1",
     "node-datachannel": "0.33.6",
     "protobufjs": "8.8.1"
   },

@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import nodeDataChannel from "node-datachannel";
 import protobuf from "protobufjs";
+import { cameraFormat, startCamera } from "./camera.ts";
+import { errorMessage, log } from "./log.ts";
 
 // A huddle's audio runs on an Amazon Chime meeting. Slack only lists someone
 // as a participant once their audio is connected, so the bot joins it: Chime
@@ -19,7 +21,7 @@ type SignalFrame = {
   type: string;
   error?: { status?: number; description?: string };
   joinack?: { turn_credentials?: TurnCredentials };
-  suback?: { sdp_answer?: string };
+  suback?: { sdp_answer?: string; duplex?: string };
   audio_status?: { audio_status?: number };
   ping_pong?: { type?: string; ping_id?: number };
 };
@@ -124,6 +126,7 @@ export async function connectMedia(
   let timers: ReturnType<typeof setInterval>[] = [];
   let over = false;
   let ready = false;
+  let stopCamera: (() => void) | undefined;
   // Rejects when the connection dies before it is ready, failing the connect.
   const aborted = Promise.withResolvers<never>();
   aborted.promise.catch(() => {});
@@ -136,7 +139,9 @@ export async function connectMedia(
   };
 
   const teardown = () => {
+    if (over) return;
     over = true;
+    stopCamera?.();
     for (const timer of timers) clearInterval(timer);
     timers = [];
     socket.onclose = null;
@@ -236,10 +241,19 @@ export async function connectMedia(
     audio.addOpusCodec(111, "minptime=10;useinbandfec=1");
     audio.addSSRC(ssrc, "eternal-huddle", "eternal-huddle", "audio");
     // Chime will not set up a session without a video line, even an idle one.
-    const video = new Video("1", "Inactive");
-    video.addH264Codec(102, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f");
+    const videoSsrc = ssrc + 1;
     const audioTrack = peer.addTrack(audio);
-    const videoTrack = peer.addTrack(video);
+    const tracks = [audioTrack];
+    function addVideo(enabled: boolean) {
+      const video = new Video("1", enabled ? "SendRecv" : "Inactive");
+      video.addH264Codec(102, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f");
+      if (enabled) video.addSSRC(videoSsrc, "eternal-huddle", "eternal-huddle", "video");
+      const track = peer!.addTrack(video);
+      // node-datachannel closes native tracks when their wrappers are collected.
+      tracks.push(track);
+      return track;
+    }
+    addVideo(false);
 
     const gathered = new Promise<void>((resolve) =>
       peer!.onGatheringStateChange((state) => state === "complete" && resolve()),
@@ -261,41 +275,119 @@ export async function connectMedia(
     const offer = peer.localDescription()?.sdp ?? "";
     if (!/typ relay/.test(offer)) throw new Error("No TURN relay candidate; Chime media is unreachable");
 
-    send("SUBSCRIBE", {
-      sub: {
-        duplex: 1, // RX: the bot sends nothing
-        send_streams: [
-          {
-            media_type: 1,
-            track_label: "AmazonChimeExpressAudio",
-            stream_id: 1,
-            group_id: 1,
-            framerate: 15,
-            max_bitrate_kbps: 600,
-            avg_bitrate_bps: 400_000,
-            attendee_id: attendee.AttendeeId,
-          },
-        ],
-        receive_stream_ids: [0],
-        // How the JS SDK marks a unified-plan offer.
-        sdp_offer: offer.replace(/^o=\S+/m, "o=mozilla-chrome"),
-        audio_host: meeting.MediaPlacement.AudioHostUrl,
-        audio_checkin: false,
-        audio_muted: false,
-      },
-    });
-    const answer = (await step(wait("SUBSCRIBE_ACK"))).suback?.sdp_answer;
-    if (!answer) throw new Error("Chime refused SUBSCRIBE");
-    peer.setRemoteDescription(
-      answer
-        .split("\r\n")
-        .filter((line) => !/typ srflx/.test(line))
-        .join("\r\n"),
-      "answer",
-    );
+    async function subscribe(sdp: string, video: boolean) {
+      const { width, height, fps, maxKbps } = cameraFormat;
+      const audioStream = {
+        media_type: 1, track_label: "AmazonChimeExpressAudio", stream_id: 1, group_id: 1,
+        framerate: 15, max_bitrate_kbps: 600, avg_bitrate_bps: 400_000, attendee_id: attendee.AttendeeId,
+      };
+      const cameraStream = {
+        media_type: 2, track_label: "AmazonChimeExpressVideo", stream_id: 2, group_id: 2,
+        framerate: fps, max_bitrate_kbps: maxKbps, attendee_id: attendee.AttendeeId, width, height,
+      };
+      if (!send("SUBSCRIBE", {
+        sub: {
+          duplex: video ? 3 : 1,
+          send_streams: video ? [audioStream, cameraStream] : [audioStream],
+          receive_stream_ids: [0],
+          sdp_offer: sdp.replace(/^o=\S+/m, "o=mozilla-chrome"),
+          audio_host: meeting.MediaPlacement.AudioHostUrl,
+          audio_checkin: false,
+          audio_muted: false,
+        },
+      })) throw new Error("Chime signaling closed");
+      const ack = (await step(wait("SUBSCRIBE_ACK"))).suback;
+      if (over || !ack?.sdp_answer) throw new Error("Chime refused SUBSCRIBE");
+      const answer = ack.sdp_answer.split("\r\n").filter((line) => !/typ srflx/.test(line)).join("\r\n");
+      peer!.setRemoteDescription(answer, "answer");
+      const videoAnswer = answer.split(/(?=^m=)/m).find((section) => section.startsWith("m=video"));
+      const payload = videoAnswer?.match(/a=rtpmap:(\d+) H264\/90000/i)?.[1];
+      if (video && (ack.duplex === "RX" || !payload || /^(m=video 0 |a=inactive|a=sendonly)/m.test(videoAnswer!)))
+        throw new Error("Chime declined camera video");
+      return Number(payload);
+    }
+    await subscribe(offer, false);
     await step(Promise.race([connected, timeout(15_000, "Chime media did not connect within 15s")]));
     if (over) throw new Error("Chime connection ended while connecting");
     ready = true;
+
+    // As in HuddleFM, replace the video description under the same MID and
+    // re-subscribe without disturbing the silent audio connection.
+    let videoRtp: { payload: number; config: InstanceType<typeof nodeDataChannel.RtpPacketizationConfig> } | undefined;
+    const changeVideo = async (enabled: boolean) => {
+      const track = addVideo(enabled);
+      const local = new Promise<string>((resolve) => {
+        peer!.onLocalDescription((sdp, type) => {
+          if (type === "offer") resolve(peer!.localDescription()?.sdp ?? sdp);
+        });
+        peer!.setLocalDescription();
+      });
+      const sdp = await Promise.race([local, timeout(5_000, "Timed out creating camera offer")]);
+      if (over || leaving) return;
+      const payload = await subscribe(sdp, enabled);
+      if (!enabled || over || leaving) return;
+      // Preserve the sequence number for this SSRC across off/on cycles.
+      if (videoRtp?.payload !== payload) {
+        videoRtp = { payload, config: new nodeDataChannel.RtpPacketizationConfig(videoSsrc, "eternal-huddle", payload, 90_000) };
+      }
+      const rtp = videoRtp.config;
+      const packetizer = new nodeDataChannel.H264RtpPacketizer("StartSequence", rtp, 1100);
+      packetizer.addToChain(new nodeDataChannel.RtcpSrReporter(rtp));
+      packetizer.addToChain(new nodeDataChannel.RtcpNackResponder());
+      track.setMediaHandler(packetizer);
+      const openedAt = Date.now();
+      return (picture: Buffer) => {
+        if (!track.isOpen()) {
+          if (Date.now() - openedAt > 5_000) throw new Error("Camera track did not open");
+          return;
+        }
+        rtp.timestamp = Math.floor(performance.now() * 90) >>> 0;
+        if (!track.sendMessageBinary(picture)) throw new Error("Camera track failed to send");
+      };
+    };
+
+    let leaving = false;
+    let elapsed: (() => number) | undefined;
+    let stopFeed: (() => void) | undefined;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let changing = false;
+    let videoEnabled = false;
+    const retryCamera = (error: unknown) => {
+      if (over || leaving) return;
+      log("camera.failed", { error: errorMessage(error) });
+      stopFeed?.();
+      stopFeed = undefined;
+      clearTimeout(retry);
+      retry = setTimeout(() => {
+        retry = undefined;
+        void syncCamera();
+      }, 15_000);
+    };
+    async function syncCamera() {
+      if (changing || over || leaving || retry) return;
+      changing = true;
+      try {
+        while (!over && !leaving && (Boolean(elapsed) !== videoEnabled || (elapsed && !stopFeed))) {
+          const enabled = Boolean(elapsed);
+          const write = await changeVideo(enabled);
+          videoEnabled = enabled;
+          if (over || leaving) return;
+          if (write && elapsed) stopFeed = startCamera(() => elapsed!(), write, retryCamera);
+        }
+      } catch (error) {
+        try {
+          if (!over && peer?.signalingState() === "have-local-offer") peer.setLocalDescription("rollback");
+        } catch {}
+        retryCamera(error);
+      } finally {
+        changing = false;
+      }
+    }
+    stopCamera = () => {
+      leaving = true;
+      clearTimeout(retry);
+      stopFeed?.();
+    };
 
     let pingId = 0;
     timers.push(
@@ -310,16 +402,25 @@ export async function connectMedia(
     );
 
     return {
+      setCamera(timer: (() => number) | undefined) {
+        if (leaving || over) return;
+        elapsed = timer;
+        if (!timer) {
+          stopFeed?.();
+          stopFeed = undefined;
+        }
+        void syncCamera();
+      },
       /** Leaves the meeting properly, so Slack sees the bot go at once. */
       async leave() {
         if (over) return;
+        stopCamera?.();
         if (send("LEAVE", { leave: {} })) await wait("LEAVE_ACK", 3_000).catch(() => {});
         teardown();
       },
       /** Drops the connection without leaving, e.g. on shutdown. */
       close: teardown,
-      // node-datachannel closes a track once its wrapper is garbage collected.
-      tracks: [audioTrack, videoTrack],
+      tracks,
     };
   } catch (error) {
     teardown();
